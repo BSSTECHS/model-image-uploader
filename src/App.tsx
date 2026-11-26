@@ -24,6 +24,7 @@ import {
 } from './lib/folder-matcher'
 import {
   demoContext,
+  describeError,
   feishuGateway,
   getDemoRecords,
   getFeishuContext,
@@ -34,17 +35,15 @@ import './App.css'
 
 type LoadState = 'loading' | 'ready' | 'error'
 
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
-  if (typeof error === 'string') return error
-  return '未知错误，请打开控制台查看详情'
-}
-
 function ImageThumb({ file }: { file: File }) {
   const url = useMemo(() => URL.createObjectURL(file), [file])
   useEffect(() => () => URL.revokeObjectURL(url), [url])
   return <img className="folder-thumb" src={url} alt="文件夹内首张图片预览" loading="lazy" decoding="async" />
 }
+
+// 汇总里按这个顺序列出需要处理的文件夹
+const problemStatuses: FolderGroup['status'][] = ['error', 'unmatched', 'duplicate', 'tooMany', 'empty']
+const SUMMARY_NAMES = 20
 
 const statusText: Record<FolderGroup['status'], string> = {
   matched: '可上传',
@@ -116,7 +115,7 @@ export default function App() {
         }
       } catch (error) {
         if (cancelled) return
-        setLoadError(errorMessage(error))
+        setLoadError(describeError(error))
         setLoadState('error')
       }
     }
@@ -125,6 +124,10 @@ export default function App() {
       cancelled = true
     }
   }, [isDemo])
+
+  function fieldName(id: string) {
+    return context?.modelFields.find((field) => field.id === id)?.name
+  }
 
   async function refreshMatches(
     nextFolders = folders,
@@ -143,10 +146,19 @@ export default function App() {
             nextFolders.filter((folder) => !folder.isRootGroup && folder.files.length).map((folder) => folder.normalizedName))
         : records
       setRecords(nextRecords)
-      const matched = matchFolders(nextFolders, nextRecords)
+      const matched = matchFolders(nextFolders, nextRecords, fieldName(nextModelFieldId))
       setFolders(applyOverwriteValidation(matched, overwrite))
     } catch (error) {
-      setNotice(`读取记录失败：${errorMessage(error)}`)
+      setNotice(`读取记录失败：${describeError(error)}`)
+      // 不能留旧的匹配结果：换了字段后读失败，旧 recordId 会把图写到别的记录
+      setRecords([])
+      setFolders(nextFolders.map((folder) => ({
+        ...folder,
+        status: 'unmatched',
+        recordId: undefined,
+        existingCount: 0,
+        message: '读取表格记录失败，点「刷新匹配」重试',
+      })))
     } finally {
       setMatching(false)
     }
@@ -170,7 +182,6 @@ export default function App() {
       setNotice('所选文件已在当前任务中，未重复添加')
       return
     }
-    setFolders(merged)
     await refreshMatches(merged, true)
   }
 
@@ -185,7 +196,8 @@ export default function App() {
 
   function changeOverwrite(next: boolean) {
     setOverwrite(next)
-    setFolders((current) => applyOverwriteValidation(matchFolders(current, records), next))
+    if (!records.length) return
+    setFolders((current) => applyOverwriteValidation(matchFolders(current, records, fieldName(modelFieldId)), next))
   }
 
   function removeFolder(id: string) {
@@ -210,8 +222,21 @@ export default function App() {
     if (!pending.length) return
 
     setUploading(true)
-    setUploadStarted(true)
     setNotice('')
+    // 插件只在打开时读一次数据表；用户中途切了表，继续传会写进原来那张表
+    try {
+      const active = await bitable.base.getActiveTable()
+      if (active.id !== context.tableId) {
+        setNotice(`你已切到别的数据表，插件仍连着「${context.tableName}」，为免传错表已停止。要传到当前表，请关闭插件后重新打开`)
+        setUploading(false)
+        return
+      }
+    } catch (error) {
+      setNotice(`确认当前数据表失败：${describeError(error)}`)
+      setUploading(false)
+      return
+    }
+    setUploadStarted(true)
     setProgress({ current: 0, total: pending.length })
 
     for (const folder of pending) {
@@ -220,18 +245,21 @@ export default function App() {
         ? { ...item, message: '正在上传并写入记录…' }
         : item))
       try {
-        await gateway.uploadFolder(context.tableId, folder, overwrite, attachmentFieldId)
+        const { uploaded, skipped } = await gateway.uploadFolder(context.tableId, folder, overwrite, attachmentFieldId)
+        const skippedText = skipped ? `，跳过 ${skipped} 张表里已有的同名图片` : ''
         setFolders((current) => current.map((item) => item.id === folder.id
           ? {
               ...item,
               status: 'success',
-              message: overwrite ? `已覆盖为 ${item.files.length} 张图片` : `已追加 ${item.files.length} 张图片`,
-              existingCount: overwrite ? item.files.length : item.existingCount + item.files.length,
+              message: overwrite
+                ? `已覆盖为 ${uploaded} 张图片`
+                : uploaded ? `已追加 ${uploaded} 张图片${skippedText}` : `${skipped} 张图片表里都已有，没有重复追加`,
+              existingCount: overwrite ? uploaded : item.existingCount + uploaded,
             }
           : item))
       } catch (error) {
         setFolders((current) => current.map((item) => item.id === folder.id
-          ? { ...item, status: 'error', message: errorMessage(error) }
+          ? { ...item, status: 'error', message: describeError(error) }
           : item))
       } finally {
         setProgress((current) => ({ ...current, current: current.current + 1 }))
@@ -249,6 +277,11 @@ export default function App() {
   const pendingCount = matchedCount + failedCount
   const totalImages = folders.reduce((sum, folder) => sum + (folder.status === 'matched' ? folder.files.length : 0), 0)
   const canConfigure = !matching && !uploading && !uploadStarted
+  const problems = problemStatuses
+    .map((status) => ({ status, names: folders.filter((folder) => folder.status === status).map((folder) => folder.name) }))
+    .filter((group) => group.names.length)
+  const replacing = folders.filter((folder) => folder.status === 'matched' && folder.existingCount > 0)
+  const replacedAttachments = replacing.reduce((sum, folder) => sum + folder.existingCount, 0)
 
   if (loadState === 'loading') {
     return <main className="center-state"><LoaderCircle className="spin" size={26} /><p>正在连接当前多维表格…</p></main>
@@ -315,7 +348,7 @@ export default function App() {
             </select>
           </label>
         </div>
-        <p className="field-hint">型号文件夹名与匹配字段值完全一致，不做模糊匹配。</p>
+        <p className="field-hint">文件夹名要和型号字段的值一致（首尾空格不算），不做模糊匹配。</p>
       </section>
 
       <section className="files-section" aria-labelledby="files-title">
@@ -376,6 +409,19 @@ export default function App() {
               {blockedCount > 0 && <span className="warning-text"><b>{blockedCount}</b> 个需处理</span>}
               {successCount > 0 && <span className="success-text"><b>{successCount}</b> 个已完成</span>}
             </div>
+            {problems.length > 0 && (
+              <ul className="problem-summary" aria-label="需要处理的文件夹">
+                {problems.map(({ status, names }) => (
+                  <li key={status}>
+                    <b>{statusText[status]} {names.length} 个：</b>
+                    {names.slice(0, SUMMARY_NAMES).join('、')}{names.length > SUMMARY_NAMES ? ` 等 ${names.length} 个，见下方列表` : ''}
+                  </li>
+                ))}
+                {canConfigure && problems.some(({ status }) => status !== 'error') && (
+                  <li className="problem-tip">改了表里的数据，点「刷新匹配」；改了本地文件夹，点该行 × 移除后重新选择。</li>
+                )}
+              </ul>
+            )}
             <div className="folder-list">
               {folders.map((folder) => (
                 <article className={`folder-row status-${folder.status}`} key={folder.id}>
@@ -418,7 +464,11 @@ export default function App() {
             <input type="checkbox" checked={overwrite} disabled={!canConfigure} onChange={(event) => changeOverwrite(event.target.checked)} />
             <span>
               <strong>{overwrite ? '覆盖已有附件' : '追加到已有附件'}</strong>
-              <small>{overwrite ? '上传后仅保留本次图片，请谨慎操作' : '保留原附件，把新图片添加到后面'}</small>
+              <small>{overwrite
+                ? replacedAttachments
+                  ? `会删掉 ${replacing.length} 条记录里共 ${replacedAttachments} 个原附件，只保留本次图片`
+                  : '这些记录目前都没有附件，覆盖和追加结果一样'
+                : '保留原附件，把新图片加到后面；表里已有的同名图片会跳过'}</small>
             </span>
           </label>
 

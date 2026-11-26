@@ -4,9 +4,10 @@ import { defineConfig } from "vite"
 import { inspectAttr } from 'kimi-plugin-inspect-react'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   base: './',
-  plugins: [inspectAttr(), react()],
+  // inspectAttr 只给本地调试用，不进生产包（否则每个元素都带源码路径属性）
+  plugins: command === 'serve' ? [inspectAttr(), react()] : [react()],
   build: {
     rollupOptions: {
       output: {
@@ -25,4 +26,4 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
     },
   },
-});
+}));

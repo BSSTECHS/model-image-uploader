@@ -728,3 +728,32 @@ footer {
     animation-iteration-count: 1 !important;
   }
 }
+
+.problem-summary {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  list-style: none;
+  border-radius: 6px;
+  background: var(--warning-soft);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.problem-summary li + li {
+  margin-top: 4px;
+}
+
+.problem-summary b {
+  color: var(--warning);
+}
+
+.status-unmatched .folder-message,
+.status-empty .folder-message {
+  color: var(--warning);
+}
+
+.problem-summary .problem-tip {
+  color: var(--muted);
+}

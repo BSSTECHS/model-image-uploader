@@ -60,9 +60,13 @@ export function modelKeys(value: unknown): string[] {
   return key ? [key] : []
 }
 
+// 只认扩展名：浏览器会把 .psd 等也标成 image/*，那些不该进上架图片
 export function isImage(file: File): boolean {
-  return file.type.startsWith('image/') || IMAGE_EXTENSION.test(file.name)
+  return IMAGE_EXTENSION.test(file.name)
 }
+
+// 数字按大小排：1.jpg、2.jpg、10.jpg，和访达/资源管理器一致
+const pathCollator = new Intl.Collator('zh-CN', { numeric: true })
 
 function relativePath(file: File): string {
   return String(file.webkitRelativePath || '').replace(/\\/g, '/')
@@ -91,7 +95,7 @@ function emptyFolder(name: string, isRootGroup = false): FolderGroup {
 /**
  * 单个型号模式：A001/图片.jpg → A001。
  * 总文件夹模式：商品图片/A001/图片.jpg → A001；更深层子目录仍归入对应型号。
- * 重复添加同一目录时按完整相对路径、大小和修改时间去重。
+ * 重复添加同一目录时按完整相对路径、大小和修改时间去重；只增不减，删改过的文件夹要先移除再选。
  */
 export function mergeSelectedFiles(
   current: FolderGroup[],
@@ -108,8 +112,12 @@ export function mergeSelectedFiles(
   for (const file of Array.from(selected)) {
     const segments = relativePath(file).split('/').filter(Boolean)
     if (!segments.length) continue
+    // 隐藏文件和目录（macOS 的 ._xxx.jpg、.DS_Store、__MACOSX 里的东西）不是图片，直接忽略
+    if (segments.some((segment) => segment.startsWith('.'))) continue
 
     const isRootGroup = mode === 'parent' && segments.length <= 2
+    // 根目录的非图片文件（desktop.ini 等）不单列一行
+    if (isRootGroup && !isImage(file)) continue
     const modelFolderName = mode === 'parent' && segments.length > 2 ? segments[1] : segments[0]
     const folderName = isRootGroup ? `${segments[0]}（根目录散图）` : modelFolderName
     if (!folderName) continue
@@ -137,17 +145,19 @@ export function mergeSelectedFiles(
 
   return folders.map((folder) => ({
     ...folder,
-    files: folder.files.sort((a, b) => relativePath(a).localeCompare(relativePath(b), 'zh-CN')),
+    files: folder.files.sort((a, b) => pathCollator.compare(relativePath(a), relativePath(b))),
   }))
 }
 
-export function matchFolders(folders: FolderGroup[], records: RecordEntry[]): FolderGroup[] {
+export function matchFolders(folders: FolderGroup[], records: RecordEntry[], fieldName = '型号字段'): FolderGroup[] {
   const recordMap = new Map<string, RecordEntry[]>()
+  const lowerMap = new Map<string, string>()
   for (const record of records) {
     for (const key of modelKeys(record.modelText)) {
       const list = recordMap.get(key) || []
       list.push(record)
       recordMap.set(key, list)
+      lowerMap.set(key.toLowerCase(), key)
     }
   }
 
@@ -156,28 +166,33 @@ export function matchFolders(folders: FolderGroup[], records: RecordEntry[]): Fo
       ...folder,
       recordId: undefined,
       status: 'unmatched',
-      message: '未找到对应记录',
+      message: '',
       existingCount: 0,
     }
 
     if (!folder.files.length) {
-      return { ...base, status: 'empty', message: '文件夹内没有可上传图片' }
+      const skipped = folder.skippedFiles ? `（${folder.skippedFiles} 个非图片文件已跳过）` : ''
+      return { ...base, status: 'empty', message: `文件夹里没有图片${skipped}` }
     }
     if (folder.isRootGroup) {
       return {
         ...base,
         status: 'unmatched',
-        message: '根目录散图不会上传，请移入对应型号子文件夹后重新选择',
+        message: `根目录直接放了 ${folder.files.length} 张图，判断不了型号：移到对应型号子文件夹`,
       }
     }
 
     const matches = recordMap.get(folder.normalizedName) || []
-    if (!matches.length) return base
+    if (!matches.length) {
+      const similar = lowerMap.get(folder.normalizedName.toLowerCase())
+      const hint = similar ? `表里有「${similar}」，大小写不同` : '核对文件夹名和表里的型号是否一致'
+      return { ...base, message: `「${fieldName}」里没有「${folder.name}」：${hint}` }
+    }
     if (matches.length > 1) {
       return {
         ...base,
         status: 'duplicate',
-        message: `表内有 ${matches.length} 条相同型号记录，已阻止上传`,
+        message: `「${fieldName}」为「${folder.name}」的记录有 ${matches.length} 条：删掉或改掉多余的`,
       }
     }
 
@@ -188,7 +203,7 @@ export function matchFolders(folders: FolderGroup[], records: RecordEntry[]): Fo
         recordId: record.recordId,
         existingCount: record.existingCount,
         status: 'tooMany',
-        message: `图片超过单个附件单元格的 ${MAX_ATTACHMENTS} 个上限`,
+        message: `有 ${folder.files.length} 张图，单个附件格最多 ${MAX_ATTACHMENTS} 个：减少图片`,
       }
     }
 
@@ -205,11 +220,12 @@ export function matchFolders(folders: FolderGroup[], records: RecordEntry[]): Fo
 export function applyOverwriteValidation(folders: FolderGroup[], overwrite: boolean): FolderGroup[] {
   return folders.map((folder) => {
     if (folder.status !== 'matched') return folder
-    if (!overwrite && folder.existingCount + folder.files.length > MAX_ATTACHMENTS) {
+    const total = folder.existingCount + folder.files.length
+    if (!overwrite && total > MAX_ATTACHMENTS) {
       return {
         ...folder,
         status: 'tooMany',
-        message: `追加后共 ${folder.existingCount + folder.files.length} 个附件，超过 ${MAX_ATTACHMENTS} 个上限`,
+        message: `原有 ${folder.existingCount} + 本次 ${folder.files.length} = ${total} 个，超过 ${MAX_ATTACHMENTS} 个上限：减少图片，或先在表里删掉旧附件`,
       }
     }
     return folder
